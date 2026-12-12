@@ -1,12 +1,36 @@
-param([string]$OutputDirectory)
+param([string]$OutputDirectory, [string]$RenewFromDirectory)
 $ErrorActionPreference = 'Stop'
 
 $workspace = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')).TrimEnd('\', '/')
-$requested = if ($OutputDirectory) { $OutputDirectory } elseif ($env:ACB_TLS_DIR) { $env:ACB_TLS_DIR } else { Join-Path $env:LOCALAPPDATA 'ACB\tls-dev' }
+$renewSource = if ($RenewFromDirectory) { [IO.Path]::GetFullPath($RenewFromDirectory).TrimEnd('\', '/') } else { $null }
+$requested = if ($OutputDirectory) {
+    $OutputDirectory
+} elseif ($renewSource) {
+    Join-Path (Split-Path $renewSource -Parent) ((Split-Path $renewSource -Leaf) + '-renewed-' + (Get-Date -Format 'yyyyMMddHHmmss'))
+} elseif ($env:ACB_TLS_DIR) {
+    $env:ACB_TLS_DIR
+} else {
+    Join-Path $env:LOCALAPPDATA 'ACB\tls-dev'
+}
 $output = [IO.Path]::GetFullPath($requested).TrimEnd('\', '/')
 if ($output.Equals($workspace, [StringComparison]::OrdinalIgnoreCase) -or
     $output.StartsWith($workspace + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
     throw 'El directorio TLS debe estar fuera del workspace ACB.'
+}
+if ($renewSource) {
+    if ($renewSource.Equals($workspace, [StringComparison]::OrdinalIgnoreCase) -or
+        $renewSource.StartsWith($workspace + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'El directorio TLS de origen debe estar fuera del workspace ACB.'
+    }
+    if ($output.Equals($renewSource, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'La renovación requiere un directorio de salida distinto; los archivos existentes no se reemplazan.'
+    }
+    if (Test-Path -LiteralPath $output) {
+        throw "El directorio de salida ya existe; no se reemplaza: $output"
+    }
+    if (-not (Test-Path -LiteralPath $renewSource -PathType Container)) {
+        throw "No existe el directorio TLS de origen: $renewSource"
+    }
 }
 $manifest = Join-Path $PSScriptRoot 'tls-certificates.tsv'
 if (-not (Test-Path -LiteralPath $manifest)) { throw 'Falta el inventario tls-certificates.tsv.' }
@@ -65,12 +89,33 @@ function Test-Service($Service) {
 
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 $caKey = Join-Path $output 'ca.key'; $caCert = Join-Path $output 'ca.crt'
-if ((Test-Path -LiteralPath $caKey) -ne (Test-Path -LiteralPath $caCert)) {
-    throw 'La CA está incompleta; no se reemplaza automáticamente.'
-}
-if (-not (Test-Path -LiteralPath $caCert)) {
+$serialFile = Join-Path $output 'ca.srl'
+if ($renewSource) {
+    $sourceCaKey = Join-Path $renewSource 'ca.key'
+    $sourceCaCert = Join-Path $renewSource 'ca.crt'
+    $serialFile = Join-Path $renewSource 'ca.srl'
+    if (-not (Test-Path -LiteralPath $sourceCaKey) -or -not (Test-Path -LiteralPath $sourceCaCert) -or
+        -not (Test-Path -LiteralPath $serialFile)) {
+        throw 'La renovación requiere ca.key, ca.crt y ca.srl en el origen; no se emite con seriales nuevos o ambiguos.'
+    }
+    Copy-Item -LiteralPath $sourceCaCert -Destination $caCert
+    foreach ($service in $services) {
+        $sourceKey = Join-Path $renewSource ($service.name + '.key')
+        if (-not (Test-Path -LiteralPath $sourceKey)) {
+            throw "Falta la clave existente de $($service.name); no se reemplaza ni se genera una identidad nueva."
+        }
+        $destinationKey = Join-Path $output ($service.name + '.key')
+        Copy-Item -LiteralPath $sourceKey -Destination $destinationKey
+        Restrict-Key $destinationKey
+    }
+    $caKey = $sourceCaKey
+    $caCert = $sourceCaCert
+} elseif (-not (Test-Path -LiteralPath $caKey)) {
     $null = OpenSsl @('req', '-x509', '-newkey', 'rsa:3072', '-nodes', '-sha256', '-days', '730', '-subj', '/CN=ACB Local Development CA', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-keyout', $caKey, '-out', $caCert)
     Restrict-Key $caKey
+}
+if ((Test-Path -LiteralPath $caKey) -ne (Test-Path -LiteralPath $caCert)) {
+    throw 'La CA está incompleta; no se reemplaza automáticamente.'
 }
 Test-Ca
 
@@ -98,7 +143,12 @@ foreach ($service in $services) {
             $null = OpenSsl @('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-subj', ('/CN=' + $service.cn), '-keyout', $key, '-out', $csr)
             Restrict-Key $key
         }
-        $null = OpenSsl @('x509', '-req', '-in', $csr, '-CA', $caCert, '-CAkey', $caKey, '-CAcreateserial', '-days', '365', '-sha256', '-extfile', $ext, '-out', $crt)
+        $serialArguments = if ($renewSource -or (Test-Path -LiteralPath $serialFile)) {
+            @('-CAserial', $serialFile)
+        } else {
+            @('-CAcreateserial')
+        }
+        $null = OpenSsl (@('x509', '-req', '-in', $csr, '-CA', $caCert, '-CAkey', $caKey) + $serialArguments + @('-days', '365', '-sha256', '-extfile', $ext, '-out', $crt))
         Test-Service $service
     } finally { Remove-Item -LiteralPath $csr, $ext -Force -ErrorAction SilentlyContinue }
 }
@@ -147,4 +197,5 @@ if (-not $env:ACB_TLS_TRUSTSTORE_PASSWORD) {
     } finally { Remove-Item -LiteralPath $exported -Force -ErrorAction SilentlyContinue }
 }
 Write-Output "Material TLS validado en $output. No se reemplazaron archivos existentes."
+if ($renewSource) { Write-Output "Se copiaron las claves de servicio y se emitieron certificados nuevos; la CA y su serial permanecen en $renewSource." }
 Write-Output 'La confianza del navegador en ca.crt debe configurarse manualmente.'

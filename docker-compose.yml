@@ -1,55 +1,82 @@
+x-api-gateway: &api-gateway
+  image: ${API_GATEWAY_IMAGE:-api-gateway:dev}
+  build:
+    context: .
+    dockerfile: Dockerfile
+  env_file:
+    - ${ACB_GATEWAY_ENV_FILE:-.env}
+  environment:
+    NODE_ENV: development
+    PORT: 5062
+    PATHS_SERVICE_URL: https://geoloca-api:8000
+    GPS_SERVICE_URL: https://geoloca-gps:8080
+    AUTH_SERVICE_URL: https://acb-auth:8084
+    USERS_SERVICE_URL: https://acb-users:8083
+    ROUTES_SERVICE_URL: https://acb-routes:8082
+    OPERATIONS_SERVICE_URL: https://acb-operations:8081
+    ACB_TLS_CERT_FILE: /run/acb-tls/gateway.crt
+    ACB_TLS_KEY_FILE: /run/acb-tls/gateway.key
+    NODE_EXTRA_CA_CERTS: /run/acb-tls/ca.crt
+  volumes:
+    - type: bind
+      source: ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/gateway.crt
+      target: /run/acb-tls/gateway.crt
+      read_only: true
+    - type: bind
+      source: ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/gateway.key
+      target: /run/acb-tls/gateway.key
+      read_only: true
+    - type: bind
+      source: ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/ca.crt
+      target: /run/acb-tls/ca.crt
+      read_only: true
+  restart: unless-stopped
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  networks:
+    gateway-backend:
+      aliases: [gateway-backends]
+    acb-net: {}
+
 services:
+  api-gateway-app:
+    <<: *api-gateway
+    deploy:
+      replicas: 1
+      endpoint_mode: dnsrr
+
+  api-gateway-replicas:
+    <<: *api-gateway
+    deploy:
+      replicas: ${API_GATEWAY_REPLICAS:-1}
+      endpoint_mode: dnsrr
+
   api-gateway:
-    build:
-      context: .
-      dockerfile: Dockerfile
-
-    container_name: api-gateway
-
-    env_file:
-      - ${ACB_GATEWAY_ENV_FILE:-.env}
-
+    image: haproxy:3.2-alpine
     ports:
       - "127.0.0.1:5062:5062"
-
-    environment:
-      NODE_ENV: development
-      PORT: 5062
-      PATHS_SERVICE_URL: https://geoloca-api:8000
-      GPS_SERVICE_URL: https://geoloca-gps:8080
-      AUTH_SERVICE_URL: https://acb-auth:8084
-      USERS_SERVICE_URL: https://acb-users:8083
-      ROUTES_SERVICE_URL: https://acb-routes:8082
-      OPERATIONS_SERVICE_URL: https://acb-operations:8081
-      ACB_TLS_CERT_FILE: /run/acb-tls/gateway.crt
-      ACB_TLS_KEY_FILE: /run/acb-tls/gateway.key
-      NODE_EXTRA_CA_CERTS: /run/acb-tls/ca.crt
-
+    configs:
+      - source: api_gateway_lb_config
+        target: /usr/local/etc/haproxy/haproxy.cfg
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      gateway-backend: {}
+      acb-net:
+        aliases: [api-gateway]
     volumes:
-      - type: bind
-        source: ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/gateway.crt
-        target: /run/acb-tls/gateway.crt
-        read_only: true
-      - type: bind
-        source: ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/gateway.key
-        target: /run/acb-tls/gateway.key
-        read_only: true
       - type: bind
         source: ${ACB_TLS_DIR:?Set external ACB_TLS_DIR}/ca.crt
         target: /run/acb-tls/ca.crt
         read_only: true
 
-    restart: unless-stopped
+configs:
+  api_gateway_lb_config:
+    file: ./loadbalancer/api-gateway.cfg
 
-    # Permite alcanzar los servicios de adminACB publicados en el host
-    # tambien cuando Docker corre en Linux.
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-
-    networks:
-      - acb-net
-    
 networks:
+  gateway-backend: {}
   acb-net:
     external: true
     name: acb-net

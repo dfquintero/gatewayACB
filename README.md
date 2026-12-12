@@ -116,6 +116,8 @@ las cabeceras `RateLimit` y `RateLimit-Policy`; al superarlo el gateway responde
 | `RATE_LIMIT_LOGIN_MAX`   | Intentos de login por IP + usuario y ventana (5 por defecto).                                            |
 | `TRUST_PROXY`            | Valor de `trust proxy` de Express (`loopback, linklocal, uniquelocal` por defecto).                      |
 | `PORT`                   | Puerto del gateway (5062 por defecto).                                                                   |
+| `API_GATEWAY_IMAGE`      | Imagen del gateway; `api-gateway:dev` por defecto para Compose local.                                   |
+| `API_GATEWAY_REPLICAS`   | Copias adicionales de `api-gateway` en Compose/Swarm (1 por defecto; máximo 99).                          |
 
 `POST /api/v1/tracking-sessions` exige un JWT de guía; el gateway reemplaza
 `guide_id` con el sujeto del token y `policy_id` con `GPS_POLICY_ID`. Las
@@ -144,9 +146,49 @@ docker network create acb-net   # una sola vez
 docker compose up -d --build
 ```
 
-El contenedor se une a `acb-net` y usa los alias DNS de los servicios Java,
-Python y GPS. El despliegue Compose requiere `ACB_TLS_DIR` y un `.env` local;
-sirve HTTPS en `127.0.0.1:5062` y valida los certificados de sus destinos.
+HAProxy publica `127.0.0.1:5062` y distribuye conexiones TLS en round robin
+entre la instancia base y las copias configuradas por
+`API_GATEWAY_REPLICAS`. El balanceador descubre los backends por DNS y conserva
+el TLS passthrough. El despliegue requiere `ACB_TLS_DIR` y un `.env` local; las
+instancias del gateway se unen a `acb-net` y usan los alias DNS de los servicios
+Java, Python y GPS. Configure entre 1 y 99 copias adicionales; el límite total
+de destinos del balanceador es 100. El limitador de solicitudes conserva su
+almacenamiento en memoria por instancia, así que los límites no se comparten
+entre contenedores gateway.
+
+### Docker Swarm HA
+
+`docker-compose.swarm.yml` es el stack de producción separado del Compose
+local. Construye y publica la imagen, crea previamente los secretos Swarm
+`acb_gateway_jwt_secret` y `acb_gateway_gps_token`, y define `API_GATEWAY_IMAGE`
+y `ACB_TLS_DIR` en el entorno del cliente de despliegue. El segundo secreto
+debe coincidir con `GPS_GATEWAY_INTERNAL_TOKEN` del GPS; el primero debe
+coincidir con el secreto JWT usado por los servicios ACB. No se cargan desde
+un archivo `.env` al entorno del contenedor: el entrypoint Swarm los lee desde
+secretos montados y falla explícitamente si faltan.
+
+Guarda ambos valores en archivos protegidos fuera del workspace y crea los
+secretos en el manager Swarm. La red externa `acb-net` también debe existir
+como overlay y ser compartida por los servicios ACB.
+
+```powershell
+$env:API_GATEWAY_REPLICAS="1"
+$env:API_GATEWAY_IMAGE="registry.example.org/acb/gateway:latest"
+$env:ACB_TLS_DIR="C:\secure\acb-tls"
+docker secret create acb_gateway_jwt_secret C:\secure\acb\jwt-secret.txt
+docker secret create acb_gateway_gps_token C:\secure\acb\gps-internal-token.txt
+docker build -t $env:API_GATEWAY_IMAGE .
+docker push $env:API_GATEWAY_IMAGE
+docker stack config -c .\docker-compose.swarm.yml
+docker stack deploy -c .\docker-compose.swarm.yml acb-gateway
+```
+
+El stack coloca una tarea HAProxy y publica 5062 con routing mesh. Esta tarea
+es un punto único de fallo: ante su caída, el servicio queda sin entrada hasta
+que Swarm la reinicie o reprograme. El routing mesh permite conectar a varios
+nodos, pero no replica HAProxy. `API_GATEWAY_REPLICAS` controla las tareas
+adicionales del Gateway. El rate limit sigue siendo local a cada proceso y no
+se comparte entre réplicas.
 
 ## One-command ACB Development Setup
 
