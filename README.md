@@ -190,37 +190,36 @@ nodos, pero no replica HAProxy. `API_GATEWAY_REPLICAS` controla las tareas
 adicionales del Gateway. El rate limit sigue siendo local a cada proceso y no
 se comparte entre réplicas.
 
-## One-command ACB Development Setup
+## Arranque completo del workspace
 
 Con Docker Compose, OpenSSL, `keytool` (JDK) y `curl` disponibles, ubique los cinco
 repositorios como carpetas hermanas en `ACB`. Desde la raíz de ese workspace:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\gatewayACB\scripts\Start-AcbDev.ps1
+.\Start-ACB.ps1
 ```
 
 ```bash
-bash ./gatewayACB/scripts/start-acb-dev.sh
+./Start-ACB.sh
 ```
 
 El comando crea los `.env` que falten sin reemplazar valores personales, prepara
 una CA y certificados de desarrollo fuera de Git, conserva o crea el truststore
 con una contraseña local propia, configura `ACB_TLS_DIR` para los cinco Compose,
-valida la configuración, crea `acb-net` si falta y levanta los stacks existentes.
-También completa secretos funcionales faltantes de sesiones y GPS para que los
-ejemplos locales puedan arrancar. La CA del navegador se instala manualmente;
-el script comprueba HTTPS con `ca.crt` sin cambiar la confianza del sistema.
+valida la configuración, crea `acb-net` si falta, levanta los stacks en orden,
+espera los contenedores y los endpoints HTTPS, y carga los datos demo. Los datos
+se conservan entre arranques normales; use `-Reset`/`--reset` solo para borrar
+contenedores y volúmenes.
 
 Al terminar, compruebe `https://localhost:8443`, `https://localhost:8280` y
-`https://localhost:5062/api/v1/health`. Puede usar `-PrepareOnly` o `--prepare-only`
-para validar la preparación sin levantar contenedores. Si ya existe un
-`truststore.p12` sin contraseña local válida, o una variable de proceso TLS
-contradice un `.env`, el script se detiene y explica el conflicto sin reemplazar
-certificados ni volúmenes. La ruta TLS puede cambiarse con `-TlsDirectory` o
-`--tls-dir`; por defecto usa la carpeta local de datos del usuario.
-Si un puerto publicado, por ejemplo `5432`, está ocupado por otro proceso, el
-script se detiene antes de iniciar contenedores; libere ese puerto o acuerde
-su configuración con el equipo. No cambia puertos ni detiene servicios ajenos.
+`https://localhost:5062/api/v1/health`. Puede usar `-PrepareOnly` o
+`--prepare-only` para validar la preparación sin levantar contenedores. Si ya
+existe un `truststore.p12` sin contraseña local válida, o una variable de proceso
+TLS contradice un `.env`, el script se detiene y explica el conflicto sin
+reemplazar certificados ni volúmenes. La ruta TLS puede cambiarse con
+`-TlsDirectory` o `--tls-dir`; por defecto usa la carpeta local de datos del
+usuario. Si un puerto publicado está ocupado, el arranque de ese stack falla y el
+script se detiene; libere el puerto o ajústelo en el `.env` correspondiente.
 
 ## Development TLS Certificate Generation
 
