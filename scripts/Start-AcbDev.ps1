@@ -193,7 +193,17 @@ foreach ($repo in $repos) {
         if ($ProjectPrefix) { $arguments += @('-p', ("$ProjectPrefix-$repo").ToLowerInvariant()) }
         $expected = @(& docker @arguments config --services)
         $running = @(& docker @arguments ps --filter status=running --services)
-        $missing = @($expected | Where-Object { $running -notcontains $_ })
+        $completed = @()
+        if ($repo -eq 'geolocaACB') {
+            $completed = @('acb_mongo_replica_set_init')
+            $initializerId = @(& docker @arguments ps -a -q 'acb_mongo_replica_set_init' | Where-Object { $_ })
+            if ($initializerId.Count -ne 1) { Fail 'No se encontró el contenedor inicializador de MongoDB.' }
+            $initializer = (& docker inspect $initializerId[0] | Out-String | ConvertFrom-Json)[0]
+            if ($initializer.State.Status -ne 'exited' -or $initializer.State.ExitCode -ne 0) {
+                Fail 'El inicializador del Replica Set MongoDB no terminó correctamente.'
+            }
+        }
+        $missing = @($expected | Where-Object { $completed -notcontains $_ -and $running -notcontains $_ })
         if ($missing.Count) { Fail "Servicios sin iniciar en ${repo}: $($missing -join ', ')" }
     } finally { Pop-Location }
 }

@@ -35,7 +35,7 @@ if ($renewSource) {
 $manifest = Join-Path $PSScriptRoot 'tls-certificates.tsv'
 if (-not (Test-Path -LiteralPath $manifest)) { throw 'Falta el inventario tls-certificates.tsv.' }
 $services = @(Import-Csv -LiteralPath $manifest -Delimiter "`t")
-if ($services.Count -ne 16) { throw 'Inventario de certificados incompleto.' }
+if ($services.Count -ne 15) { throw 'Inventario de certificados incompleto.' }
 $found = Get-Command openssl -ErrorAction SilentlyContinue
 $openssl = if ($found) { $found.Source } else { 'C:\Program Files\Git\usr\bin\openssl.exe' }
 if (-not (Test-Path -LiteralPath $openssl)) { throw 'OpenSSL no está disponible (se acepta el de Git for Windows).' }
@@ -67,7 +67,7 @@ function Test-Ca {
     $null = OpenSsl @('verify', '-CAfile', $caCert, $caCert)
     $constraints = OpenSsl @('x509', '-in', $caCert, '-noout', '-ext', 'basicConstraints')
     if (-not $constraints.Contains('CA:TRUE')) { throw 'La CA existente no tiene CA:TRUE.' }
-    Test-Pair $caCert $caKey
+    if (Test-Path -LiteralPath $caKey) { Test-Pair $caCert $caKey }
 }
 function Test-Service($Service) {
     $name = $Service.name
@@ -84,7 +84,19 @@ function Test-Service($Service) {
         if ($available -notcontains $expected) { throw "Falta SAN $expected en $name." }
     }
     $usage = OpenSsl @('x509', '-in', $crt, '-noout', '-ext', 'extendedKeyUsage')
-    if ($usage -notmatch 'TLS Web Server Authentication|serverAuth') { throw "Falta serverAuth en $name." }
+    foreach ($expectedUsage in $Service.eku.Split(',')) {
+        switch ($expectedUsage) {
+            'serverAuth' {
+                if ($usage -notmatch 'TLS Web Server Authentication|serverAuth') { throw "Falta serverAuth en $name." }
+                $null = OpenSsl @('verify', '-purpose', 'sslserver', '-CAfile', $caCert, $crt)
+            }
+            'clientAuth' {
+                if ($usage -notmatch 'TLS Web Client Authentication|clientAuth') { throw "Falta clientAuth en $name." }
+                $null = OpenSsl @('verify', '-purpose', 'sslclient', '-CAfile', $caCert, $crt)
+            }
+            default { throw "Uso extendido no válido en el inventario para $name." }
+        }
+    }
 }
 
 New-Item -ItemType Directory -Path $output -Force | Out-Null
@@ -110,14 +122,18 @@ if ($renewSource) {
     }
     $caKey = $sourceCaKey
     $caCert = $sourceCaCert
-} elseif (-not (Test-Path -LiteralPath $caKey)) {
+} elseif (-not (Test-Path -LiteralPath $caKey) -and -not (Test-Path -LiteralPath $caCert)) {
     $null = OpenSsl @('req', '-x509', '-newkey', 'rsa:3072', '-nodes', '-sha256', '-days', '730', '-subj', '/CN=ACB Local Development CA', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-keyout', $caKey, '-out', $caCert)
     Restrict-Key $caKey
 }
-if ((Test-Path -LiteralPath $caKey) -ne (Test-Path -LiteralPath $caCert)) {
+if (-not (Test-Path -LiteralPath $caCert)) {
     throw 'La CA está incompleta; no se reemplaza automáticamente.'
 }
 Test-Ca
+if (-not (Test-Path -LiteralPath $caKey) -and
+    @($services | Where-Object { -not (Test-Path -LiteralPath (Join-Path $output ($_.name + '.crt'))) }).Count) {
+    throw 'Faltan certificados de servicio y la clave privada de la CA no está disponible para emitirlos.'
+}
 
 # Preflight: un certificado existente inválido o sin clave detiene la ejecución
 # antes de emitir otros certificados. Una clave huérfana sí puede reutilizarse.
@@ -135,7 +151,7 @@ foreach ($service in $services) {
     $key = Join-Path $output ($service.name + '.key'); $crt = Join-Path $output ($service.name + '.crt')
     if (Test-Path -LiteralPath $crt) { continue }
     $csr = Join-Path $output ($service.name + '.csr'); $ext = Join-Path $output ($service.name + '.ext')
-    @('basicConstraints=critical,CA:FALSE', 'keyUsage=critical,digitalSignature,keyEncipherment', 'extendedKeyUsage=serverAuth', ('subjectAltName=' + $service.san)) | Set-Content -LiteralPath $ext -Encoding Ascii
+    @('basicConstraints=critical,CA:FALSE', 'keyUsage=critical,digitalSignature,keyEncipherment', ('extendedKeyUsage=' + $service.eku), ('subjectAltName=' + $service.san)) | Set-Content -LiteralPath $ext -Encoding Ascii
     try {
         if (Test-Path -LiteralPath $key) {
             $null = OpenSsl @('req', '-new', '-sha256', '-subj', ('/CN=' + $service.cn), '-key', $key, '-out', $csr)
