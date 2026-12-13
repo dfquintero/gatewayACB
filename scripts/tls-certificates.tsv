@@ -7,10 +7,9 @@ auth	acb-auth	DNS:acb-auth,DNS:localhost,IP:127.0.0.1
 users	acb-users	DNS:acb-users,DNS:localhost,IP:127.0.0.1
 routes	acb-routes	DNS:acb-routes,DNS:localhost,IP:127.0.0.1
 operations	acb-operations	DNS:acb-operations,DNS:localhost,IP:127.0.0.1
-mysql	acb_mysql_db	DNS:acb_mysql_db,DNS:mysql-0,DNS:mysql-1,DNS:mysql-2,DNS:localhost,IP:127.0.0.1
-postgres	acb_postgres_db	DNS:acb_postgres_db,DNS:postgres-0,DNS:postgres-1,DNS:postgres-2,DNS:localhost,IP:127.0.0.1
-mongo	acb_mongo_db	DNS:acb_mongo_db,DNS:mongo-0,DNS:mongo-1,DNS:mongo-2,DNS:localhost,IP:127.0.0.1
-redis-gps	acb_gps_redis	DNS:acb_gps_redis,DNS:acb_gps_redis_1,DNS:acb_gps_redis_2,DNS:acb_gps_redis_3,DNS:acb_gps_sentinel_1,DNS:acb_gps_sentinel_2,DNS:acb_gps_sentinel_3,DNS:localhost,IP:127.0.0.1
+mysql	acb_mysql_db	DNS:acb_mysql_db,DNS:acb_mysql_replica_1,DNS:acb_mysql_replica_2,DNS:localhost,IP:127.0.0.1
+postgres	acb_postgres_db	DNS:acb_postgres_db,DNS:acb_postgres_replica_1,DNS:acb_postgres_replica_2,DNS:localhost,IP:127.0.0.1
+mongo	acb_mongo_db	DNS:acb_mongo_db,DNS:acb_mongo_replica_1,DNS:acb_mongo_replica_2,DNS:localhost,IP:127.0.0.1
 redis-sessions	redis	DNS:redis,DNS:localhost,IP:127.0.0.1
 webadmin	localhost	DNS:localhost,DNS:web-tls,IP:127.0.0.1
 next	localhost	DNS:localhost,IP:127.0.0.1
