@@ -116,6 +116,8 @@ las cabeceras `RateLimit` y `RateLimit-Policy`; al superarlo el gateway responde
 | `RATE_LIMIT_LOGIN_MAX`   | Intentos de login por IP + usuario y ventana (5 por defecto).                                            |
 | `TRUST_PROXY`            | Valor de `trust proxy` de Express (`loopback, linklocal, uniquelocal` por defecto).                      |
 | `PORT`                   | Puerto del gateway (5062 por defecto).                                                                   |
+| `API_GATEWAY_IMAGE`      | Imagen del gateway; `api-gateway:dev` por defecto para Compose local.                                   |
+| `API_GATEWAY_REPLICAS`   | Copias adicionales de `api-gateway` en Compose/Swarm (1 por defecto; máximo 99).                          |
 
 `POST /api/v1/tracking-sessions` exige un JWT de guía; el gateway reemplaza
 `guide_id` con el sujeto del token y `policy_id` con `GPS_POLICY_ID`. Las
@@ -144,41 +146,80 @@ docker network create acb-net   # una sola vez
 docker compose up -d --build
 ```
 
-El contenedor se une a `acb-net` y usa los alias DNS de los servicios Java,
-Python y GPS. El despliegue Compose requiere `ACB_TLS_DIR` y un `.env` local;
-sirve HTTPS en `127.0.0.1:5062` y valida los certificados de sus destinos.
+HAProxy publica `127.0.0.1:5062` y distribuye conexiones TLS en round robin
+entre la instancia base y las copias configuradas por
+`API_GATEWAY_REPLICAS`. El balanceador descubre los backends por DNS y conserva
+el TLS passthrough. El despliegue requiere `ACB_TLS_DIR` y un `.env` local; las
+instancias del gateway se unen a `acb-net` y usan los alias DNS de los servicios
+Java, Python y GPS. Configure entre 1 y 99 copias adicionales; el límite total
+de destinos del balanceador es 100. El limitador de solicitudes conserva su
+almacenamiento en memoria por instancia, así que los límites no se comparten
+entre contenedores gateway.
 
-## One-command ACB Development Setup
+### Docker Swarm HA
+
+`docker-compose.swarm.yml` es el stack de producción separado del Compose
+local. Construye y publica la imagen, crea previamente los secretos Swarm
+`acb_gateway_jwt_secret` y `acb_gateway_gps_token`, y define `API_GATEWAY_IMAGE`
+y `ACB_TLS_DIR` en el entorno del cliente de despliegue. El segundo secreto
+debe coincidir con `GPS_GATEWAY_INTERNAL_TOKEN` del GPS; el primero debe
+coincidir con el secreto JWT usado por los servicios ACB. No se cargan desde
+un archivo `.env` al entorno del contenedor: el entrypoint Swarm los lee desde
+secretos montados y falla explícitamente si faltan.
+
+Guarda ambos valores en archivos protegidos fuera del workspace y crea los
+secretos en el manager Swarm. La red externa `acb-net` también debe existir
+como overlay y ser compartida por los servicios ACB.
+
+```powershell
+$env:API_GATEWAY_REPLICAS="1"
+$env:API_GATEWAY_IMAGE="registry.example.org/acb/gateway:latest"
+$env:ACB_TLS_DIR="C:\secure\acb-tls"
+docker secret create acb_gateway_jwt_secret C:\secure\acb\jwt-secret.txt
+docker secret create acb_gateway_gps_token C:\secure\acb\gps-internal-token.txt
+docker build -t $env:API_GATEWAY_IMAGE .
+docker push $env:API_GATEWAY_IMAGE
+docker stack config -c .\docker-compose.swarm.yml
+docker stack deploy -c .\docker-compose.swarm.yml acb-gateway
+```
+
+El stack coloca una tarea HAProxy y publica 5062 con routing mesh. Esta tarea
+es un punto único de fallo: ante su caída, el servicio queda sin entrada hasta
+que Swarm la reinicie o reprograme. El routing mesh permite conectar a varios
+nodos, pero no replica HAProxy. `API_GATEWAY_REPLICAS` controla las tareas
+adicionales del Gateway. El rate limit sigue siendo local a cada proceso y no
+se comparte entre réplicas.
+
+## Arranque completo del workspace
 
 Con Docker Compose, OpenSSL, `keytool` (JDK) y `curl` disponibles, ubique los cinco
 repositorios como carpetas hermanas en `ACB`. Desde la raíz de ese workspace:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\gatewayACB\scripts\Start-AcbDev.ps1
+.\Start-ACB.ps1
 ```
 
 ```bash
-bash ./gatewayACB/scripts/start-acb-dev.sh
+./Start-ACB.sh
 ```
 
 El comando crea los `.env` que falten sin reemplazar valores personales, prepara
 una CA y certificados de desarrollo fuera de Git, conserva o crea el truststore
 con una contraseña local propia, configura `ACB_TLS_DIR` para los cinco Compose,
-valida la configuración, crea `acb-net` si falta y levanta los stacks existentes.
-También completa secretos funcionales faltantes de sesiones y GPS para que los
-ejemplos locales puedan arrancar. La CA del navegador se instala manualmente;
-el script comprueba HTTPS con `ca.crt` sin cambiar la confianza del sistema.
+valida la configuración, crea `acb-net` si falta, levanta los stacks en orden,
+espera los contenedores y los endpoints HTTPS, y carga los datos demo. Los datos
+se conservan entre arranques normales; use `-Reset`/`--reset` solo para borrar
+contenedores y volúmenes.
 
 Al terminar, compruebe `https://localhost:8443`, `https://localhost:8280` y
-`https://localhost:5062/api/v1/health`. Puede usar `-PrepareOnly` o `--prepare-only`
-para validar la preparación sin levantar contenedores. Si ya existe un
-`truststore.p12` sin contraseña local válida, o una variable de proceso TLS
-contradice un `.env`, el script se detiene y explica el conflicto sin reemplazar
-certificados ni volúmenes. La ruta TLS puede cambiarse con `-TlsDirectory` o
-`--tls-dir`; por defecto usa la carpeta local de datos del usuario.
-Si un puerto publicado, por ejemplo `5432`, está ocupado por otro proceso, el
-script se detiene antes de iniciar contenedores; libere ese puerto o acuerde
-su configuración con el equipo. No cambia puertos ni detiene servicios ajenos.
+`https://localhost:5062/api/v1/health`. Puede usar `-PrepareOnly` o
+`--prepare-only` para validar la preparación sin levantar contenedores. Si ya
+existe un `truststore.p12` sin contraseña local válida, o una variable de proceso
+TLS contradice un `.env`, el script se detiene y explica el conflicto sin
+reemplazar certificados ni volúmenes. La ruta TLS puede cambiarse con
+`-TlsDirectory` o `--tls-dir`; por defecto usa la carpeta local de datos del
+usuario. Si un puerto publicado está ocupado, el arranque de ese stack falla y el
+script se detiene; libere el puerto o ajústelo en el `.env` correspondiente.
 
 ## Development TLS Certificate Generation
 

@@ -1,0 +1,111 @@
+version: "3.9"
+
+x-gateway-deploy: &gateway-deploy
+  endpoint_mode: dnsrr
+  placement:
+    max_replicas_per_node: 1
+  restart_policy:
+    condition: on-failure
+    delay: 5s
+
+x-api-gateway: &api-gateway
+  image: ${API_GATEWAY_IMAGE:?Set a published API_GATEWAY_IMAGE}
+  entrypoint: ["/bin/sh", "/run/swarm-entrypoint.sh"]
+  environment:
+    NODE_ENV: production
+    PORT: "5062"
+    PATHS_SERVICE_URL: https://geoloca-api:8000
+    GPS_SERVICE_URL: https://geoloca-gps:8080
+    AUTH_SERVICE_URL: https://acb-auth:8084
+    USERS_SERVICE_URL: https://acb-users:8083
+    ROUTES_SERVICE_URL: https://acb-routes:8082
+    OPERATIONS_SERVICE_URL: https://acb-operations:8081
+    ACB_TLS_CERT_FILE: /run/acb-tls/gateway.crt
+    ACB_TLS_KEY_FILE: /run/secrets/gateway.key
+    NODE_EXTRA_CA_CERTS: /run/acb-tls/ca.crt
+    GPS_POLICY_ID: ${GPS_POLICY_ID:-demo-school-v1}
+    RATE_LIMIT_WINDOW_MS: ${RATE_LIMIT_WINDOW_MS:-60000}
+    RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-120}
+    RATE_LIMIT_LOGIN_MAX: ${RATE_LIMIT_LOGIN_MAX:-5}
+    TRUST_PROXY: ${TRUST_PROXY:-loopback,linklocal,uniquelocal}
+  configs:
+    - source: gateway_certificate
+      target: /run/acb-tls/gateway.crt
+    - source: acb_ca
+      target: /run/acb-tls/ca.crt
+    - source: api_gateway_entrypoint
+      target: /run/swarm-entrypoint.sh
+  secrets:
+    - source: gateway_private_key
+      target: gateway.key
+    - source: gateway_jwt_secret
+      target: api-gateway-jwt-secret
+    - source: gateway_gps_token
+      target: api-gateway-gps-token
+  networks:
+    gateway-backend:
+      aliases: [gateway-backends]
+    acb-net: {}
+services:
+  api-gateway-app:
+    <<: *api-gateway
+    deploy:
+      <<: *gateway-deploy
+      replicas: 1
+
+  api-gateway-replicas:
+    <<: *api-gateway
+    deploy:
+      <<: *gateway-deploy
+      replicas: ${API_GATEWAY_REPLICAS:-1}
+
+  api-gateway:
+    image: haproxy:3.2-alpine
+    ports:
+      - target: 5062
+        published: 5062
+        protocol: tcp
+        mode: ingress
+    configs:
+      - source: api_gateway_lb_config
+        target: /usr/local/etc/haproxy/haproxy.cfg
+      - source: acb_ca
+        target: /run/acb-tls/ca.crt
+    networks:
+      gateway-backend: {}
+      acb-net:
+        aliases: [api-gateway]
+    deploy:
+      replicas: 1
+      endpoint_mode: vip
+      restart_policy:
+        condition: any
+        delay: 5s
+
+configs:
+  api_gateway_lb_config:
+    file: ./loadbalancer/api-gateway.cfg
+  api_gateway_entrypoint:
+    file: ./scripts/swarm-entrypoint.sh
+  gateway_certificate:
+    file: ${ACB_TLS_DIR:?Set the external ACB_TLS_DIR}/gateway.crt
+  acb_ca:
+    file: ${ACB_TLS_DIR:?Set the external ACB_TLS_DIR}/ca.crt
+
+secrets:
+  gateway_private_key:
+    file: ${ACB_TLS_DIR:?Set the external ACB_TLS_DIR}/gateway.key
+  gateway_jwt_secret:
+    external: true
+    name: ${API_GATEWAY_JWT_SECRET_NAME:-acb_gateway_jwt_secret}
+  gateway_gps_token:
+    external: true
+    name: ${API_GATEWAY_GPS_TOKEN_SECRET_NAME:-acb_gateway_gps_token}
+
+networks:
+  gateway-backend:
+    driver: overlay
+    internal: true
+  acb-net:
+    external: true
+    name: ${ACB_SERVICE_NETWORK:-acb-net}

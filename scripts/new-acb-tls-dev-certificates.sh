@@ -9,15 +9,63 @@ script_dir="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 workspace="$(CDPATH= cd -- "$script_dir/../.." && pwd -P)"
 manifest="$script_dir/tls-certificates.tsv"
 [[ -f "$manifest" ]] || fail 'Falta tls-certificates.tsv.'
-output="${ACB_TLS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/ACB/tls-dev}"
+output_override=""
+renew_source=""
+while (($#)); do
+  case "$1" in
+    --output-dir)
+      (($# >= 2)) || fail 'Falta el valor de --output-dir.'
+      output_override="$2"
+      shift 2
+      ;;
+    --renew-from-dir)
+      (($# >= 2)) || fail 'Falta el valor de --renew-from-dir.'
+      renew_source="$2"
+      shift 2
+      ;;
+    *)
+      fail "Opción desconocida: $1"
+      ;;
+  esac
+done
+if [[ -n "$renew_source" ]]; then
+  [[ -d "$renew_source" ]] || fail "No existe el directorio TLS de origen: $renew_source"
+  renew_source="$(CDPATH= cd -- "$renew_source" && pwd -P)"
+  [[ "$renew_source" != "$workspace" && "$renew_source" != "$workspace/"* ]] || fail 'El directorio TLS de origen debe estar fuera del workspace ACB.'
+  if [[ -z "$output_override" ]]; then
+    output="${renew_source}-renewed-$(date -u +%Y%m%d%H%M%S)"
+  else
+    output="$output_override"
+  fi
+else
+  output="${output_override:-${ACB_TLS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/ACB/tls-dev}}"
+fi
 [[ "$output" = /* ]] || output="$PWD/$output"
+if [[ -n "$renew_source" ]]; then
+  [[ "$output" != "$renew_source" ]] || fail 'La renovación requiere un directorio de salida distinto; los archivos existentes no se reemplazan.'
+  [[ ! -e "$output" ]] || fail "El directorio de salida ya existe; no se reemplaza: $output"
+fi
 mkdir -p "$output"
 output="$(CDPATH= cd -- "$output" && pwd -P)"
 case "$output" in "$workspace"|"$workspace"/*) fail 'El directorio TLS debe estar fuera del workspace ACB.' ;; esac
 chmod 700 "$output" 2>/dev/null || true
-
-ca_key="$output/ca.key"
-ca_crt="$output/ca.crt"
+if [[ -n "$renew_source" ]]; then
+  [[ -f "$renew_source/ca.key" && -f "$renew_source/ca.crt" && -f "$renew_source/ca.srl" ]] || fail 'La renovación requiere ca.key, ca.crt y ca.srl en el origen.'
+  cp -- "$renew_source/ca.crt" "$output/ca.crt"
+  while IFS=$'\t' read -r name cn san eku; do
+    [[ "$name" == name ]] && continue
+    [[ -f "$renew_source/$name.key" ]] || fail "Falta la clave existente de $name; no se genera una identidad nueva."
+    cp -- "$renew_source/$name.key" "$output/$name.key"
+    chmod 600 "$output/$name.key"
+  done < "$manifest"
+  ca_key="$renew_source/ca.key"
+  ca_crt="$renew_source/ca.crt"
+  serial_file="$renew_source/ca.srl"
+else
+  ca_key="$output/ca.key"
+  ca_crt="$output/ca.crt"
+  serial_file="$output/ca.srl"
+fi
 ossl() { openssl "$@" >/dev/null 2>&1 || fail "OpenSSL rechazó un certificado o clave: $1."; }
 ossl_text() { local result; result="$(openssl "$@" 2>/dev/null)" || fail "OpenSSL rechazó un certificado o clave: $1."; printf '%s' "$result"; }
 pair_matches() {
@@ -33,8 +81,8 @@ validate_ca() {
   pair_matches "$ca_crt" "$ca_key"
 }
 validate_service() {
-  local name="$1" san_list="$2" crt="$output/$1.crt" key="$output/$1.key"
-  local san_info usage entry expected
+  local name="$1" san_list="$2" eku_list="$3" crt="$output/$1.crt" key="$output/$1.key"
+  local san_info usage entry expected required_usage purpose
   ossl x509 -in "$crt" -checkend 0 -noout
   ossl verify -CAfile "$ca_crt" "$crt"
   pair_matches "$crt" "$key"
@@ -51,7 +99,16 @@ validate_service() {
     [[ "$san_info" == *",$expected,"* ]] || fail "Falta SAN $expected en $name."
   done
   usage="$(ossl_text x509 -in "$crt" -noout -ext extendedKeyUsage)"
-  [[ "$usage" == *'TLS Web Server Authentication'* || "$usage" == *serverAuth* ]] || fail "Falta serverAuth en $name."
+  IFS=',' read -r -a expected_usages <<< "$eku_list"
+  for required in "${expected_usages[@]}"; do
+    case "$required" in
+      serverAuth) required_usage='TLS Web Server Authentication'; purpose=sslserver ;;
+      clientAuth) required_usage='TLS Web Client Authentication'; purpose=sslclient ;;
+      *) fail "Uso extendido no válido en el inventario para $name." ;;
+    esac
+    [[ "$usage" == *"$required_usage"* || "$usage" == *"$required"* ]] || fail "Falta $required en $name."
+    ossl verify -purpose "$purpose" -CAfile "$ca_crt" "$crt"
+  done
 }
 
 if [[ -f "$ca_key" && ! -f "$ca_crt" || -f "$ca_crt" && ! -f "$ca_key" ]]; then
@@ -66,38 +123,45 @@ fi
 validate_ca
 
 service_count=0
-while IFS=$'\t' read -r name cn san; do
+while IFS=$'\t' read -r name cn san eku; do
   san="${san%$'\r'}"
+  eku="${eku%$'\r'}"
   [[ "$name" == name ]] && continue
-  [[ -n "$name" && -n "$cn" && -n "$san" ]] || fail 'Inventario de certificados incompleto.'
+  [[ -n "$name" && -n "$cn" && -n "$san" && -n "$eku" ]] || fail 'Inventario de certificados incompleto.'
   service_count=$((service_count + 1))
   crt="$output/$name.crt"; key="$output/$name.key"
   if [[ -f "$crt" ]]; then
     [[ -f "$key" ]] || fail "Falta la clave privada de $name; no se reemplaza el certificado."
-    validate_service "$name" "$san"
+    validate_service "$name" "$san" "$eku"
   elif [[ -f "$key" ]]; then
     ossl pkey -in "$key" -noout
   fi
 done < "$manifest"
-[[ "$service_count" -eq 16 ]] || fail 'Inventario de certificados incompleto.'
+[[ "$service_count" -eq 15 ]] || fail 'Inventario de certificados incompleto.'
 
-while IFS=$'\t' read -r name cn san; do
+while IFS=$'\t' read -r name cn san eku; do
   san="${san%$'\r'}"
+  eku="${eku%$'\r'}"
   [[ "$name" == name ]] && continue
   crt="$output/$name.crt"; key="$output/$name.key"
   [[ ! -f "$crt" ]] || continue
   csr="$output/$name.csr"; ext="$output/$name.ext"
   printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature,keyEncipherment' \
-    'extendedKeyUsage=serverAuth' "subjectAltName=$san" > "$ext"
+    "extendedKeyUsage=$eku" "subjectAltName=$san" > "$ext"
   if [[ -f "$key" ]]; then
     ossl req -new -sha256 -subj "/CN=$cn" -key "$key" -out "$csr"
   else
     ossl req -new -newkey rsa:2048 -nodes -sha256 -subj "/CN=$cn" -keyout "$key" -out "$csr"
     chmod 600 "$key"
   fi
-  ossl x509 -req -in "$csr" -CA "$ca_crt" -CAkey "$ca_key" -CAcreateserial -days 365 -sha256 -extfile "$ext" -out "$crt"
+  if [[ -f "$serial_file" ]]; then
+    serial_args=(-CAserial "$serial_file")
+  else
+    serial_args=(-CAcreateserial)
+  fi
+  ossl x509 -req -in "$csr" -CA "$ca_crt" -CAkey "$ca_key" "${serial_args[@]}" -days 365 -sha256 -extfile "$ext" -out "$crt"
   rm -f "$csr" "$ext"
-  validate_service "$name" "$san"
+  validate_service "$name" "$san" "$eku"
 done < "$manifest"
 
 mongo_pem="$output/mongo.pem"
@@ -127,4 +191,7 @@ else
   [[ "$expected" == "$actual" ]] || fail 'El truststore no contiene la CA local actual.'
 fi
 printf 'Material TLS validado en %s. No se reemplazaron archivos existentes.\n' "$output"
+if [[ -n "$renew_source" ]]; then
+  printf 'Se copiaron las claves de servicio y se emitieron certificados nuevos; la CA y su serial permanecen en %s.\n' "$renew_source"
+fi
 printf 'La confianza del navegador en ca.crt debe configurarse manualmente.\n'
