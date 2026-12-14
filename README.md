@@ -98,6 +98,54 @@ las cabeceras `RateLimit` y `RateLimit-Policy`; al superarlo el gateway responde
 }
 ```
 
+## Pool acotado de llamadas HTTPS
+
+Cada proceso mantiene un pool FIFO independiente para `auth`, `users`, `routes`,
+`operations`, `paths` y `gps`. Se limita la concurrencia de llamadas HTTP asíncronas,
+no se crean hilos ni procesos nuevos. El clúster y HAProxy conservan su configuración.
+
+| Variable | Predeterminado | Rango |
+| --- | --- | --- |
+| `ACB_POOL_CONCURRENCY` | 8 | 1–1024 llamadas activas por servicio y proceso |
+| `ACB_POOL_MAX_QUEUE` | 32 | 0–10000 pendientes; 0 rechaza si no hay cupo |
+| `ACB_POOL_QUEUE_TIMEOUT_MS` | 250 | 1–60000 ms de espera máxima |
+
+Los overrides por servicio usan `ACB_POOL_<SERVICE>_<SUFFIX>`, por ejemplo
+`ACB_POOL_AUTH_CONCURRENCY=4`, `ACB_POOL_PATHS_MAX_QUEUE=16` o
+`ACB_POOL_GPS_QUEUE_TIMEOUT_MS=100`. Una configuración inválida impide iniciar el
+proceso. Los valores iniciales son para desarrollo, no capacidad validada por carga.
+
+Los límites son **locales a cada proceso**: el máximo teórico por backend es
+concurrencia × procesos × contenedores. No existe coordinación distribuida del pool.
+El aislamiento evita que las llamadas lentas a un backend ocupen cupos de otro;
+no limita toda la memoria HTTP entrante ni el número de promesas de un orquestador.
+
+El timeout existente de cada llamada incluye cola y ejecución. La espera efectiva
+queda limitada también por `ACB_POOL_QUEUE_TIMEOUT_MS`. Cola llena responde `503`
+con `GW_POOL_SATURATED`; espera agotada responde `503` con `GW_POOL_QUEUE_TIMEOUT`.
+Ambos conservan `service`, `correlationId` y `Retry-After: 1`. Agotar el presupuesto
+de llamada u orquestador responde `504`. No hay reintentos automáticos: cancelar
+una llamada **no revierte escrituras** que el backend ya haya aplicado.
+
+El cupo se conserva hasta consumir o cancelar el cuerpo de la respuesta. Al
+expirar un orquestador o desconectarse el cliente, se abortan llamadas activas y
+se retiran pendientes; las llamadas posteriores heredan la cancelación mediante
+un contexto aislado por solicitud. Se conserva la propagación de JWT/correlación,
+la verificación TLS de CA y hostname y los certificados existentes. Health no
+consume cupos ni publica estadísticas. `snapshot()` del pool expone contadores
+solo programáticamente; `completed` cuenta ejecuciones terminadas, incluidas fallidas.
+
+Pruebas específicas:
+
+```sh
+node --test test/worker-pool.test.js test/worker-pool.integration.test.js
+```
+
+La integración HTTPS crea certificados efímeros en un directorio temporal y los
+elimina al finalizar. Requiere OpenSSL en PATH, `OPENSSL_BIN` o la instalación
+habitual de Git for Windows. No usa certificados del entorno real ni desactiva
+validación TLS. La suite completa continúa siendo `npm test`.
+
 ## Variables de entorno
 
 | Variable                 | Descripción                                                                                              |

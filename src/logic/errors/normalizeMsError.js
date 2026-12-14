@@ -63,6 +63,14 @@ function normalizeMsError(err, options = {}) {
     const body = err.body;
     const durationMs = err.durationMs || null;
 
+    if (err.code === "GW_POOL_SATURATED" || err.code === "GW_POOL_QUEUE_TIMEOUT") {
+      return new CommunicationError({
+        type: "GATEWAY_ERROR", code: err.code, message: err.message,
+        service, status: 503, durationMs, correlationId,
+        upstreamHeaders: { "Retry-After": "1" },
+      });
+    }
+
     if (err.code === "TIMEOUT") {
       return new CommunicationError({
         type: "TIMEOUT",
@@ -217,7 +225,7 @@ function normalizeMsError(err, options = {}) {
     })();
 
     normalized.upstreamCode = err.upstreamCode || null;
-    normalized.upstreamHeaders = err.upstreamHeaders || null;
+    normalized.upstreamHeaders = err.upstreamHeaders || normalized.upstreamHeaders || null;
     return normalized;
   }
 
