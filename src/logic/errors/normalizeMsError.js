@@ -63,6 +63,14 @@ function normalizeMsError(err, options = {}) {
     const body = err.body;
     const durationMs = err.durationMs || null;
 
+    if (err.code === "GW_CIRCUIT_OPEN") {
+      return new CommunicationError({
+        type: "GATEWAY_ERROR", code: err.code, message: err.message,
+        service, status: 503, durationMs, correlationId,
+        upstreamHeaders: err.upstreamHeaders,
+      });
+    }
+
     if (err.code === "GW_POOL_SATURATED" || err.code === "GW_POOL_QUEUE_TIMEOUT") {
       return new CommunicationError({
         type: "GATEWAY_ERROR", code: err.code, message: err.message,

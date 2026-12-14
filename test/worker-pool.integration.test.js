@@ -45,6 +45,7 @@ test("HTTPS pool validates certificates, bounds load and cancels queued/active c
   const server = https.createServer({ key: readFileSync(keyPath), cert: readFileSync(certPath) }, (req, res) => {
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/status") return res.end(JSON.stringify({ active, maxActive }));
+    if (req.url === "/fail") { res.statusCode = 503; return res.end('{"message":"unavailable"}'); }
     if (req.url === "/slow" || req.url === "/api/v1/routes") {
       active++;
       maxActive = Math.max(active, maxActive);
@@ -74,7 +75,10 @@ test("HTTPS pool validates certificates, bounds load and cancels queued/active c
   await child(false, `
     const assert = require('node:assert/strict');
     const client = require('./src/data/clients/httpClient');
-    client.get('paths', '/').then(() => process.exit(1), (error) => assert.equal(error.code, 'NETWORK_ERROR'));
+    client.get('paths', '/').then(() => process.exit(1), (error) => {
+      assert.equal(error.code, 'NETWORK_ERROR');
+      assert.equal(require('./src/data/clients/serviceCircuits').circuits.paths.snapshot().failures, 1);
+    });
   `);
   await child(true, `
     const assert = require('node:assert/strict');
@@ -135,6 +139,27 @@ test("HTTPS pool validates certificates, bounds load and cancels queued/active c
         assert.equal(body.error.service, 'paths');
         assert.equal((await fetch(gatewayUrl + '/api/v1/health')).status, 200);
         await (await held).text();
+        const { CircuitBreaker } = require('./src/data/clients/circuitBreaker');
+        const { circuits } = require('./src/data/clients/serviceCircuits');
+        let now = 0;
+        circuits.paths = new CircuitBreaker({ failureThreshold: 2, failureGapMs: 30000, resetTimeoutMs: 15000, successThreshold: 2 }, () => now);
+        await assert.rejects(client.get('paths', '/fail'), { status: 503 });
+        await assert.rejects(client.get('paths', '/fail'), { status: 503 });
+        const open = await fetch(gatewayUrl + '/api/v1/routes', { headers: { 'x-correlation-id': 'cb-https' } });
+        assert.equal(open.status, 503);
+        assert.equal(open.headers.get('retry-after'), '15');
+        const openBody = await open.json();
+        assert.equal(openBody.error.code, 'GW_CIRCUIT_OPEN');
+        assert.equal(openBody.error.service, 'paths');
+        assert.equal(openBody.error.correlationId, 'cb-https');
+        assert.equal((await fetch(gatewayUrl + '/api/v1/health')).status, 200);
+        assert.deepEqual(await client.get('auth', '/'), { ok: true });
+        now = 15000;
+        await client.get('paths', '/');
+        assert.equal(circuits.paths.snapshot().state, 'HALF_OPEN');
+        await client.get('paths', '/');
+        assert.equal(circuits.paths.snapshot().state, 'CLOSED');
+        await (await fetch(gatewayUrl + '/api/v1/routes')).text();
       } finally {
         gateway.closeAllConnections();
         await new Promise((resolve) => gateway.close(resolve));

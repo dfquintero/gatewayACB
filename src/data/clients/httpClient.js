@@ -1,6 +1,7 @@
 const services = require("../../config/services");
 const timeouts = require("../../config/timeouts");
 const { pools } = require("./servicePools");
+const { circuits, callWithCircuit } = require("./serviceCircuits");
 const { currentSignal } = require("../../logic/utils/executionContext");
 
 class HttpError extends Error {
@@ -90,6 +91,8 @@ async function request(service, path, options = {}) {
   const signal = AbortSignal.any([controller.signal, options.signal, currentSignal()].filter(Boolean));
 
   try {
+    signal.throwIfAborted();
+    circuits[service].check();
     return await pools[service].run(async () => {
       if (performance.now() >= deadline) controller.abort(timeoutError);
       signal.throwIfAborted();
@@ -128,42 +131,49 @@ async function request(service, path, options = {}) {
         }
       }
 
-      const res = await fetch(url, fetchOptions);
-      const contentType = res.headers.get("content-type") || "";
-      let body = null;
-      if (contentType.includes("application/json")) {
-        body = await res.json().catch((error) => {
-          signal.throwIfAborted();
-          if (error instanceof SyntaxError) return null;
-          throw error;
-        });
-      } else {
-        const text = await res.text();
-        body = text || null;
-      }
+      return callWithCircuit(service, async () => {
+        const res = await fetch(url, fetchOptions);
+        const contentType = res.headers.get("content-type") || "";
+        let body = null;
+        if (contentType.includes("application/json")) {
+          body = await res.json().catch((error) => {
+            signal.throwIfAborted();
+            if (error instanceof SyntaxError) return null;
+            throw error;
+          });
+        } else {
+          const text = await res.text();
+          body = text || null;
+        }
 
-      signal.throwIfAborted();
-      if (!res.ok) {
-        const message =
-          (body && typeof body === "object" && body.message) ||
-          `Error HTTP ${res.status} al llamar a ${service}`;
-        throw new HttpError(message, res.status, service, body, {
-          durationMs: Date.now() - start,
-          upstreamCode: extractUpstreamCode(service, body),
-          upstreamHeaders: pickUpstreamHeaders(res.headers),
-        });
-      }
+        signal.throwIfAborted();
+        if (!res.ok) {
+          const message =
+            (body && typeof body === "object" && body.message) ||
+            `Error HTTP ${res.status} al llamar a ${service}`;
+          throw new HttpError(message, res.status, service, body, {
+            durationMs: Date.now() - start,
+            upstreamCode: extractUpstreamCode(service, body),
+            upstreamHeaders: pickUpstreamHeaders(res.headers),
+          });
+        }
 
-      if (options.fullResponse) {
-        return { body, status: res.status, headers: res.headers };
-      }
-      return body;
+        if (options.fullResponse) {
+          return { body, status: res.status, headers: res.headers };
+        }
+        return body;
+      }, { signal, timeoutError });
     }, { signal });
   } catch (err) {
     const durationMs = Date.now() - start;
     if (signal.aborted) {
       if (signal.reason === timeoutError) timeoutError.durationMs = durationMs;
       throw signal.reason;
+    }
+    if (err.code === "GW_CIRCUIT_OPEN") {
+      throw new HttpError("Servicio temporalmente bloqueado por el Circuit Breaker", 503, service, null, {
+        code: err.code, durationMs, upstreamHeaders: { "Retry-After": String(err.retryAfter) },
+      });
     }
     if (err.code === "GW_POOL_SATURATED" || err.code === "GW_POOL_QUEUE_TIMEOUT") {
       throw new HttpError("Capacidad temporal del Gateway agotada", 503, service, null, {

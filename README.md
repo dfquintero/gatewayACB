@@ -146,6 +146,57 @@ elimina al finalizar. Requiere OpenSSL en PATH, `OPENSSL_BIN` o la instalación
 habitual de Git for Windows. No usa certificados del entorno real ni desactiva
 validación TLS. La suite completa continúa siendo `npm test`.
 
+## Circuit Breaker por servicio
+
+Los mismos seis backends tienen circuitos independientes en memoria **por proceso**.
+No comparten estado entre workers, contenedores o reinicios, ni prueban la salud de
+cada réplica detrás de un balanceador. No se modifica el clúster ni HAProxy.
+
+| Variable | Predeterminado | Rango |
+| --- | --- | --- |
+| `ACB_CB_FAILURE_THRESHOLD` | 5 | 1–1000 fallos para abrir |
+| `ACB_CB_FAILURE_GAP_MS` | 30000 | 1–3600000 ms de separación máxima entre fallos |
+| `ACB_CB_RESET_TIMEOUT_MS` | 15000 | 1–3600000 ms abierto antes de probar |
+| `ACB_CB_SUCCESS_THRESHOLD` | 2 | 1–1000 éxitos de prueba para cerrar |
+
+Overrides: `ACB_CB_<SERVICE>_<SUFFIX>`, por ejemplo
+`ACB_CB_PATHS_FAILURE_THRESHOLD=3` o `ACB_CB_AUTH_RESET_TIMEOUT_MS=10000`.
+Los valores inválidos impiden el inicio. Son valores iniciales de desarrollo.
+
+- `CLOSED`: admite llamadas; errores de red/DNS/TLS, timeout de una llamada ya
+  iniciada y respuestas 5xx cuentan como fallos. Un 2xx/3xx reinicia la secuencia.
+  Un fallo después de la separación máxima inicia una secuencia nueva; no es una
+  ventana deslizante de porcentajes. Los 4xx, incluido 429, son neutrales: no suman
+  ni reinician la secuencia y conservan su respuesta original.
+- `OPEN`: rechaza con `503 GW_CIRCUIT_OPEN`, `service`, `correlationId` y
+  `Retry-After` igual al enfriamiento restante redondeado hacia arriba (mínimo 1).
+- `HALF_OPEN`: tras el enfriamiento, permite **una sola prueba simultánea**.
+  Dos éxitos consecutivos cierran con la configuración predeterminada; un fallo
+  reabre por otro período completo. Un resultado neutral o cancelación libera la
+  prueba sin cerrar y reinicia el contador de éxitos. Si otra prueba está activa,
+  se rechaza con el mismo código y `Retry-After: 1`. No hay sondeos en segundo plano:
+  las pruebas son solicitudes reales entrantes.
+
+La comprobación previa evita consumir cola mientras está abierto; se comprueba
+nuevamente al obtener cupo. Las tareas encoladas no llaman al backend si otro fallo
+abrió el circuito mientras esperaban. Los permisos se adquieren después de preparar
+el cuerpo local, y sus resultados se registran antes de liberar el cupo del pool.
+Las llamadas activas no se cancelan solo por abrir el circuito; los resultados de
+una generación anterior no pueden cambiar el estado nuevo.
+
+Los rechazos/expiraciones del pool, timeouts sin iniciar red, cancelación externa y
+cancelación del orquestador no cuentan como fallos del backend. Se conserva la
+validación HTTPS y nunca se omite un error TLS para recuperar un circuito. Health
+no usa circuitos ni expone sus estados; `snapshot()` es solo programático.
+No hay reintentos, fallback ficticio ni repetición de escrituras rechazadas.
+
+```sh
+node --test test/circuit-breaker.test.js test/circuit-breaker.client.test.js test/worker-pool.integration.test.js
+```
+
+Las pruebas de estados usan reloj inyectado; la integración comprueba apertura,
+recuperación y respuesta HTTP del Gateway usando un backend HTTPS temporal.
+
 ## Variables de entorno
 
 | Variable                 | Descripción                                                                                              |
